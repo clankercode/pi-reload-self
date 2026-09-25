@@ -1,25 +1,22 @@
-import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-
 const CONTINUATION_SLOT = "__piReloadSelfContinuationPrompt";
-const PATCH_SLOT = "__piReloadSelfExtensionContextReloadPatch";
+const PENDING_COMMAND_SLOT = "__piReloadSelfPendingCommand";
+// Idle-guard refusal counter (per queued command). Named outside the
+// continuation/pending patterns on purpose: it is runtime bookkeeping, not
+// cross-version state.
+const RETRY_COUNT_SLOT = "__piReloadSelfRetryCount";
+// Synchronous send failure counter (per queued command, capped).
+const SEND_RETRY_COUNT_SLOT = "__piReloadSelfSendRetries";
+
+/** Refusals tolerated before a queued reload command is abandoned. */
+export const IDLE_GUARD_MAX_RETRIES = 3;
+/** Synchronous send failures tolerated before the pending command is discarded. */
+export const SEND_MAX_RETRIES = 3;
 
 interface ReloadSelfGlobalState {
   [CONTINUATION_SLOT]?: string;
-  [PATCH_SLOT]?: boolean;
-}
-
-interface ReloadableContext {
-  reload?: () => Promise<void>;
-}
-
-interface ExtensionRunnerPrototype {
-  createContext: (this: ExtensionRunnerInstance) => object;
-}
-
-interface ExtensionRunnerInstance {
-  assertActive?: () => void;
-  reloadHandler?: () => Promise<void>;
+  [PENDING_COMMAND_SLOT]?: string;
+  [RETRY_COUNT_SLOT]?: number;
+  [SEND_RETRY_COUNT_SLOT]?: number;
 }
 
 function globalState(): ReloadSelfGlobalState {
@@ -37,40 +34,56 @@ export function takeContinuationPrompt(): string | undefined {
   return prompt;
 }
 
-export async function installToolContextReloadPatch(): Promise<boolean> {
+/** Store one encoded command until the current agent run has settled. */
+export function storePendingReloadCommand(command: string): boolean {
   const state = globalState();
-  if (state[PATCH_SLOT]) return true;
+  if (state[PENDING_COMMAND_SLOT]) return false;
+  state[PENDING_COMMAND_SLOT] = command;
+  return true;
+}
 
-  try {
-    const packageEntryUrl = import.meta.resolve("@earendil-works/pi-coding-agent");
-    const packageDistDir = dirname(fileURLToPath(packageEntryUrl));
-    const runnerUrl = pathToFileURL(join(packageDistDir, "core/extensions/runner.js")).href;
-    const module = (await import(runnerUrl)) as {
-      ExtensionRunner?: { prototype?: ExtensionRunnerPrototype };
-    };
-    const prototype = module.ExtensionRunner?.prototype;
-    if (!prototype || typeof prototype.createContext !== "function") {
-      return false;
-    }
+export function takePendingReloadCommand(): string | undefined {
+  const state = globalState();
+  const command = state[PENDING_COMMAND_SLOT];
+  delete state[PENDING_COMMAND_SLOT];
+  return command;
+}
 
-    const originalCreateContext = prototype.createContext;
-    prototype.createContext = function patchedCreateContext(this: ExtensionRunnerInstance) {
-      const context = originalCreateContext.call(this) as ReloadableContext;
-      if (typeof context.reload !== "function") {
-        context.reload = async () => {
-          this.assertActive?.();
-          if (typeof this.reloadHandler !== "function") {
-            throw new Error("Pi reload handler is unavailable");
-          }
-          await this.reloadHandler();
-        };
-      }
-      return context;
-    };
-
-    state[PATCH_SLOT] = true;
-    return true;
-  } catch {
-    return false;
+/**
+ * Drop a command that cannot belong to a newly started/reloaded session.
+ * Returns the dropped command so the caller can warn instead of dropping
+ * silently. Dropping a non-empty slot also resets both attempt counters (A1):
+ * they count per queued command, and a stale counter must not shorten the
+ * budget of a later command.
+ */
+export function clearPendingReloadCommand(): string | undefined {
+  const dropped = takePendingReloadCommand();
+  if (dropped !== undefined) {
+    resetAttemptCounters();
   }
+  return dropped;
+}
+
+export function refusalCount(): number {
+  const value = globalState()[RETRY_COUNT_SLOT];
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+export function setRefusalCount(count: number): void {
+  globalState()[RETRY_COUNT_SLOT] = count;
+}
+
+export function sendFailureCount(): number {
+  const value = globalState()[SEND_RETRY_COUNT_SLOT];
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+export function setSendFailureCount(count: number): void {
+  globalState()[SEND_RETRY_COUNT_SLOT] = count;
+}
+
+/** Fresh tool queue: both attempt counters start at zero for the new command. */
+export function resetAttemptCounters(): void {
+  globalState()[RETRY_COUNT_SLOT] = 0;
+  globalState()[SEND_RETRY_COUNT_SLOT] = 0;
 }
